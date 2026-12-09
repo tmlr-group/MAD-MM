@@ -1,4 +1,6 @@
 import math
+import os
+import subprocess
 from re import escape
 import torch
 from vllm import LLM, SamplingParams
@@ -6,6 +8,24 @@ from src.config_utils import LLMConfig
 from src.model_utils import TokenUsageTracker
 from typing import List, Callable
 from src.utils import extract_answers, extract_answers_with_box
+
+
+def get_dtype():
+    """bfloat16 needs compute capability >= 8.0, so older GPUs (T4, V100) fall back to float16.
+    nvidia-smi is used instead of torch.cuda so CUDA is not initialised before vLLM starts its workers."""
+    try:
+        caps = subprocess.run(["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+                              capture_output=True, text=True, timeout=30).stdout.split()
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+        if visible:
+            ids = [int(i) for i in visible.split(",") if i.strip().isdigit()]
+            caps = [caps[i] for i in ids if i < len(caps)] or caps
+        if caps and min(float(c) for c in caps) < 8.0:
+            print(">>>>>> GPU does not support bfloat16, using float16")
+            return torch.float16
+    except Exception:
+        pass
+    return torch.bfloat16
 
 
 class LanguageModel:
@@ -23,7 +43,7 @@ class LanguageModel:
         self.llm = LLM(
             model=llm_name_path,
             tensor_parallel_size=getattr(self.llm_config, "tensor_parallel_size", 1),
-            dtype=torch.bfloat16,
+            dtype=get_dtype(),
             max_model_len=getattr(self.llm_config, "max_token_length", 24064),
             gpu_memory_utilization=0.85,
         )
@@ -108,7 +128,8 @@ class LanguageModel:
             
             # perplexity calculation
             logprobs = []
-            token_logprobs = output.outputs[0].logprobs
+            # vLLM returns logprobs=None when nothing is generated (e.g. the prompt is longer than max_model_len)
+            token_logprobs = output.outputs[0].logprobs or []
             for tk_logprob in token_logprobs:
                 for key, value in tk_logprob.items():
                     if value.rank == 1:
@@ -122,9 +143,10 @@ class LanguageModel:
                 if valid_logprobs:
                     perplexity = math.exp(sum(valid_logprobs) / len(valid_logprobs))
                 else:
-                    perplexity = float("inf")
+                    perplexity = 0.0
             else:
-                perplexity = float("inf")
+                # no tokens generated: give it the lowest score, otherwise objective masking always keeps it
+                perplexity = 0.0
                 
             perplexity_list.append(perplexity)
             
