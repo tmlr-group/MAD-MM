@@ -108,7 +108,8 @@ class LanguageModel:
             
             # perplexity calculation
             logprobs = []
-            token_logprobs = output.outputs[0].logprobs
+            # vLLM returns logprobs=None when nothing is generated (e.g. the prompt is longer than max_model_len)
+            token_logprobs = output.outputs[0].logprobs or []
             for tk_logprob in token_logprobs:
                 for key, value in tk_logprob.items():
                     if value.rank == 1:
@@ -122,9 +123,10 @@ class LanguageModel:
                 if valid_logprobs:
                     perplexity = math.exp(sum(valid_logprobs) / len(valid_logprobs))
                 else:
-                    perplexity = float("inf")
+                    perplexity = 0.0
             else:
-                perplexity = float("inf")
+                # no tokens generated: give it the lowest score, otherwise objective masking always keeps it
+                perplexity = 0.0
                 
             perplexity_list.append(perplexity)
             
